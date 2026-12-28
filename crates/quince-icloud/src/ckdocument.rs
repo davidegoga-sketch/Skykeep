@@ -2793,13 +2793,20 @@ mod rewrite_tests {
         assert_eq!(after[11..], before[11..], "nor the last line");
         for (new, old) in after[6..11].iter().zip(&before[6..11]) {
             assert_ne!(new.0, old.0, "the change is this app's, not the phone's");
-            assert!(new.1 > old.1, "the checklist is no newer than the plain line");
+            assert!(
+                new.1 > old.1,
+                "the checklist is no newer than the plain line"
+            );
         }
         let clocks = |d: &[u8]| -> Vec<u64> {
             let ids = records(d).live_ids();
             ids.into_iter().map(|(_, clock)| clock).collect()
         };
-        assert_eq!(clocks(&listed), clocks(&doc), "the characters keep their ids");
+        assert_eq!(
+            clocks(&listed),
+            clocks(&doc),
+            "the characters keep their ids"
+        );
 
         // Saved again with nothing changed, nothing is stamped.
         let again = set_runs(&listed, &want).expect("set");
@@ -2811,7 +2818,10 @@ mod rewrite_tests {
         let done = records(&ticked).live_stamps();
         assert_eq!(done[..6], after[..6]);
         assert_eq!(done[11..], after[11..]);
-        assert!(done[6..11].iter().zip(&after[6..11]).all(|(n, o)| n.1 > o.1));
+        assert!(done[6..11]
+            .iter()
+            .zip(&after[6..11])
+            .all(|(n, o)| n.1 > o.1));
     }
 
     fn records(document: &[u8]) -> crate::topotext::Topo {
