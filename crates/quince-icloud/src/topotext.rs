@@ -420,6 +420,49 @@ impl Topo {
         self.writers[me].clocks[1] = stamp + 1;
     }
 
+    /// This app's place in the list of writers, and a timestamp later than every one in the
+    /// note, taken: what a change to characters already there is stamped with.
+    fn next_stamp(&mut self) -> (usize, u64) {
+        let me = self.own_writer();
+        let latest = self
+            .substrings
+            .iter()
+            .filter(|s| s.stamp_writer != 0)
+            .map(|s| s.stamp_clock)
+            .max()
+            .unwrap_or(0);
+        let stamp = self.writers[me].clocks[1].max(latest + 1);
+        self.writers[me].clocks[1] = stamp + 1;
+        (me, stamp)
+    }
+
+    /// Stamp the live text in `ranges` (from, to) as changed now, its characters keeping their
+    /// ids. A change of formatting alone is an edit too: with the old stamps, a phone that
+    /// already has the note sees nothing newer and keeps the formatting it had, so a checklist
+    /// made here stayed plain text there.
+    pub(crate) fn restamp(&mut self, ranges: &[(u64, u64)]) {
+        if ranges.iter().all(|&(from, to)| from >= to) {
+            return;
+        }
+        for &(from, to) in ranges {
+            self.split_at(from);
+            self.split_at(to);
+        }
+        let (me, stamp) = self.next_stamp();
+        let mut offset = 0;
+        for s in &mut self.substrings {
+            if s.deleted || s.length == 0 {
+                continue;
+            }
+            let end = offset + s.length;
+            if ranges.iter().any(|&(from, to)| from <= offset && end <= to) {
+                s.stamp_writer = me as u64 + 1;
+                s.stamp_clock = stamp;
+            }
+            offset = end;
+        }
+    }
+
     /// Mark `length` units from `at` deleted. The characters keep their ids, which is what
     /// lets another device's copy agree that they are gone.
     fn delete(&mut self, at: u64, length: u64) {
@@ -431,16 +474,7 @@ impl Topo {
 
         // Tombstones are a new edit to existing character IDs. Reusing the original
         // insertion stamp lets a replica keep the old live version of those characters.
-        let me = self.own_writer();
-        let latest = self
-            .substrings
-            .iter()
-            .filter(|s| s.stamp_writer != 0)
-            .map(|s| s.stamp_clock)
-            .max()
-            .unwrap_or(0);
-        let stamp = self.writers[me].clocks[1].max(latest + 1);
-        self.writers[me].clocks[1] = stamp + 1;
+        let (me, stamp) = self.next_stamp();
 
         let mut offset = 0;
         for s in &mut self.substrings {
@@ -557,6 +591,18 @@ impl Topo {
         self.writers
             .iter()
             .map(|w| (w.uuid.clone(), w.clocks.clone()))
+            .collect()
+    }
+
+    /// Who last changed each live unit, by uuid, and when, in reading order.
+    pub(crate) fn live_stamps(&self) -> Vec<(Vec<u8>, u64)> {
+        self.substrings
+            .iter()
+            .filter(|s| !s.deleted && s.length > 0)
+            .flat_map(|s| {
+                let uuid = self.writers[s.stamp_writer as usize - 1].uuid.clone();
+                std::iter::repeat_n((uuid, s.stamp_clock), s.length as usize)
+            })
             .collect()
     }
 

@@ -848,6 +848,74 @@ fn bytes_field(message: &[u8], tag: u64) -> Option<Vec<u8>> {
     None
 }
 
+/// What a run sets, whatever its length and the order its fields are written in, with the
+/// checklist item's id beside it.
+fn setting(run: &[u8]) -> (Option<Run>, Option<Vec<u8>>) {
+    let item = bytes_field(run, 2)
+        .and_then(|p| bytes_field(&p, 5))
+        .and_then(|i| bytes_field(&i, 1));
+    let set = parse_run(run).map(|r| Run { length: 0, ..r });
+    (set, item)
+}
+
+/// Where `new` runs set the text otherwise than `old` ones over the same text, as (from, to)
+/// in UTF-16 units.
+fn restyled_ranges(old: &[Vec<u8>], new: &[Vec<u8>]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut old_runs = old.iter().map(|r| (run_length(r), setting(r)));
+    let mut was = old_runs.next();
+    let mut was_end = was.as_ref().map_or(0, |(n, _)| *n);
+    let mut at = 0;
+    for run in new {
+        let is = setting(run);
+        let end = at + run_length(run);
+        while at < end {
+            while was.is_some() && was_end <= at {
+                was = old_runs.next();
+                was_end += was.as_ref().map_or(0, |(n, _)| *n);
+            }
+            let stop = if was.is_some() { end.min(was_end) } else { end };
+            if was.as_ref().is_none_or(|(_, set)| *set != is) {
+                match out.last_mut() {
+                    Some(last) if last.1 == at => last.1 = stop,
+                    _ => out.push((at, stop)),
+                }
+            }
+            at = stop;
+        }
+    }
+    out
+}
+
+/// `note` with its merge records saying the text in `ranges` was changed now, so a device that
+/// already has the note takes its new formatting. `None` when the records are not ones an edit
+/// can be made to, as [`rebuild_note_with`] refuses them; a note with none is left as it is.
+fn restamped(note: &[u8], ranges: &[(u64, u64)], total: u64) -> Option<Vec<u8>> {
+    if ranges.is_empty() || !has_field(note, PROVENANCE) {
+        return Some(note.to_vec());
+    }
+    let mut records = crate::topotext::Topo::read(note).filter(|t| t.live_length() == total)?;
+    records.restamp(ranges);
+
+    let mut out = Vec::with_capacity(note.len() + 64);
+    let mut reader = Reader::new(note);
+    let mut wrote = false;
+    while !reader.done() {
+        let begin = reader.at;
+        let key = reader.varint()?;
+        reader.skip(key & 7)?;
+        if matches!(key >> 3, PROVENANCE | WRITERS) {
+            if !wrote {
+                out.extend(records.encode());
+                wrote = true;
+            }
+        } else {
+            out.extend_from_slice(note.get(begin..reader.at)?);
+        }
+    }
+    Some(out)
+}
+
 /// Set one paragraph — the one beginning at UTF-16 offset `start` — as `change` says, and
 /// leave every other byte of the document as it was.
 ///
@@ -941,6 +1009,7 @@ pub fn set_paragraph(
     if !wrote {
         return None;
     }
+    let out = restamped(&out, &restyled_ranges(&runs, &rebuilt), total)?;
     ensure_versions(&rewrite(&plain, &TEXT_PATH[..2], &out)?)
 }
 
@@ -1208,6 +1277,7 @@ fn set_runs_with(original: &[u8], runs: &[Run], prior: &[Vec<u8>]) -> Option<Vec
             out.extend_from_slice(&length_delimited(ATTRIBUTE_RUN, r));
         }
     }
+    let out = restamped(&out, &restyled_ranges(&old, &pieces), total)?;
     ensure_versions(&rewrite(&plain, &TEXT_PATH[..2], &out)?)
 }
 
@@ -2697,6 +2767,51 @@ mod rewrite_tests {
             }
         }
         rewrite(&plain, &TEXT_PATH[..2], &rest).unwrap()
+    }
+
+    /// Lines made a checklist here, then one ticked, over a note a phone wrote. The phone takes
+    /// new formatting only for text stamped later than its own copy: with the stamps left as
+    /// they were, the checklist stayed plain text there.
+    #[test]
+    fn formatting_alone_is_stamped_as_an_edit() {
+        let plain = |length| Run {
+            length,
+            ..Run::default()
+        };
+        let item = Run {
+            style: Some(103),
+            checked: Some(false),
+            ..plain(5)
+        };
+        let doc = document("Title\nmilk\neggs");
+        let before = records(&doc).live_stamps();
+
+        let want = [plain(6), item, plain(4)];
+        let listed = set_runs(&doc, &want).expect("set");
+        let after = records(&listed).live_stamps();
+        assert_eq!(after[..6], before[..6], "the title was not changed");
+        assert_eq!(after[11..], before[11..], "nor the last line");
+        for (new, old) in after[6..11].iter().zip(&before[6..11]) {
+            assert_ne!(new.0, old.0, "the change is this app's, not the phone's");
+            assert!(new.1 > old.1, "the checklist is no newer than the plain line");
+        }
+        let clocks = |d: &[u8]| -> Vec<u64> {
+            let ids = records(d).live_ids();
+            ids.into_iter().map(|(_, clock)| clock).collect()
+        };
+        assert_eq!(clocks(&listed), clocks(&doc), "the characters keep their ids");
+
+        // Saved again with nothing changed, nothing is stamped.
+        let again = set_runs(&listed, &want).expect("set");
+        assert_eq!(records(&again), records(&listed));
+
+        // A tick is an edit of its own line, too.
+        let ticked = set_paragraph(&listed, 6, ParagraphChange::Checked(true), Some("milk"))
+            .expect("ticked");
+        let done = records(&ticked).live_stamps();
+        assert_eq!(done[..6], after[..6]);
+        assert_eq!(done[11..], after[11..]);
+        assert!(done[6..11].iter().zip(&after[6..11]).all(|(n, o)| n.1 > o.1));
     }
 
     fn records(document: &[u8]) -> crate::topotext::Topo {
